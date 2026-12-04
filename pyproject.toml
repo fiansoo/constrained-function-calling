@@ -8,12 +8,21 @@ authors = [
 ]
 requires-python = ">=3.14"
 dependencies = [
+    "llm-sdk",
     "numpy>=2.5.5",
     "pydantic>=2.14.4",
 ]
 
-[project.scripts]
-constrained-function-calling = "constrained_function_calling:main"
+[tool.uv]
+package = false
+
+[tool.uv.workspace]
+members = [
+    "llm_sdk",
+]
+
+[tool.uv.sources]
+llm-sdk = { workspace = true, editable = true }
 
 [build-system]
 requires = ["uv_build>=0.13.9,<0.14.0"]
