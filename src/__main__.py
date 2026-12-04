@@ -3,6 +3,7 @@ from pathlib import Path
 import json
 from src.schemas import FunctionCal, FunctionDef
 from llm_sdk import Small_LLM_Model
+from src.decoder import build_prompt, decode_function_call
 
 
 def parse_args() -> argparse.Namespace:
@@ -20,11 +21,11 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> None:
+    args = parse_args()
     functions_path = Path(args.functions_definition)
     input_path = Path(args.input)
     output_path = Path(args.output)
 
-    args = parse_args()
     raw_functions = json.loads(functions_path.read_text(encoding="utf-8"))
     raw_tests = json.loads(input_path.read_text(encoding="utf-8"))
 
@@ -33,13 +34,17 @@ def main() -> None:
     ]
     tests: list[FunctionCal] = [FunctionCal.model_validate(item) for item in raw_tests]
     model = Small_LLM_Model()
-
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    print(f"Loaded {len(functions)} functions and {len(tests)} tests")
-    results: list[dict[str, object]] = [
-        {"prompt": test.prompt, "function": None, "arguments": {}} for test in tests
-    ]
-    output_path.write_text(json.dumps(results, indent=2), encoding="utf-8")
+    results: list[str] = []
+    for test in tests:
+        prompt_text = build_prompt(test.prompt, functions)
+        prompt_ids: list[int] = [int(x) for x in model.encode(prompt_text).tolist()[0]]
+        raw_json = decode_function_call(
+            model=model,
+            prompt_ids=prompt_ids,
+            functions=functions,
+        )
+        results.append(raw_json)
+        print(raw_json)
 
 
 if __name__ == "__main__":
