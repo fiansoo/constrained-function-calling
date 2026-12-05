@@ -14,8 +14,8 @@ def parse_args() -> argparse.Namespace:
         default=Path("data/input/functions_definition.json"),
         help="Path to function definitions JSON file",
     )
-    _ = parser.add_argument("--input", default="data/input/function_calling_tests.json")
-    _ = parser.add_argument("--output", default="data/output/function_calls.json")
+    parser.add_argument("--input", default="data/input/function_calling_tests.json")
+    parser.add_argument("--output", default="data/output/function_calls.json")
 
     return parser.parse_args()
 
