@@ -1,16 +1,24 @@
-from dataclasses import dataclass
 import json
 from typing import Any, cast
+
 import torch
+from llm_sdk import Small_LLM_Model
+
+from src.schemas import FunctionDef
 
 
-@dataclass
-class FunctionDef:
-    name: str
-    required_args: list[str]
-    arg_types: dict[str, str]  # e.g. {"city": "string", "days": "integer"}
-    arg_enums: dict[str, list[Any]] | None = (
-        None  # e.g. {"unit": ["celsius", "fahrenheit"]}
+def build_prompt(user_prompt: str, functions: list[FunctionDef]) -> str:
+    funcs_desc = json.dumps(
+        [fn.model_dump() for fn in functions],
+        indent=2,
+    )
+    return (
+        "You are a function-calling assistant. "
+        "Select the best function and extract its arguments as a valid JSON object "
+        'with keys "name" and "arguments".\n\n'
+        f"Available functions:\n{funcs_desc}\n\n"
+        f"User request: {user_prompt}\n"
+        "JSON response:\n"
     )
 
 
@@ -34,20 +42,14 @@ def _matches_expected_type(value: Any, expected_type: str) -> bool:
     return checks.get(expected_type, False)
 
 
-def _is_valid_json_prefix(text: str) -> bool:
-    """Checks basic JSON structural balance outside string literals."""
-    stripped = text.lstrip()
-    if not stripped:
-        return True
-    if not stripped.startswith("{"):
-        return False
-
+def _brace_balance_outside_strings(text: str) -> tuple[int, bool]:
+    """Returns (brace_depth, is_valid_so_far) ignoring braces inside strings."""
     in_string = False
     escape = False
     brace_depth = 0
     bracket_depth = 0
 
-    for ch in stripped:
+    for ch in text:
         if escape:
             escape = False
             continue
@@ -69,11 +71,60 @@ def _is_valid_json_prefix(text: str) -> bool:
         elif ch == "]":
             bracket_depth -= 1
 
-        # Closed the outer object before the string ended, or went negative
         if brace_depth < 0 or bracket_depth < 0:
-            return False
+            return brace_depth, False
 
-    return True
+    return brace_depth, True
+
+
+def _is_valid_json_prefix(text: str) -> bool:
+    stripped = text.lstrip()
+    if not stripped:
+        return True
+    if not stripped.startswith("{"):
+        return False
+    _, is_valid = _brace_balance_outside_strings(stripped)
+    return is_valid
+
+
+def _is_complete_json_object(text: str) -> bool:
+    stripped = text.strip()
+    if not stripped.endswith("}"):
+        return False
+    brace_depth, is_valid = _brace_balance_outside_strings(stripped)
+    return is_valid and brace_depth == 0
+
+
+def _extract_schema_constraints(
+    fn: FunctionDef,
+) -> tuple[list[str], dict[str, str], dict[str, list[Any]]]:
+    """Reads required args, arg types, and optional enum values from FunctionDef."""
+    schema_data = fn.model_dump()
+    params = schema_data.get("parameters") if isinstance(schema_data, dict) else None
+    if not isinstance(params, dict):
+        params = {}
+
+    raw_required = params.get("required", [])
+    required_args = (
+        [str(item) for item in raw_required] if isinstance(raw_required, list) else []
+    )
+
+    raw_props = params.get("properties", {})
+    arg_types: dict[str, str] = {}
+    arg_enums: dict[str, list[Any]] = {}
+
+    if isinstance(raw_props, dict):
+        for prop_name, prop_spec in raw_props.items():
+            if not isinstance(prop_spec, dict):
+                continue
+            prop_type = prop_spec.get("type")
+            if isinstance(prop_type, str):
+                arg_types[str(prop_name)] = prop_type
+            enum_vals = prop_spec.get("enum")
+            if isinstance(enum_vals, list):
+                arg_enums[str(prop_name)] = enum_vals
+
+    return required_args, arg_types, arg_enums
 
 
 def _compatible_with_any_function(text: str, functions: list[FunctionDef]) -> bool:
@@ -82,8 +133,7 @@ def _compatible_with_any_function(text: str, functions: list[FunctionDef]) -> bo
     if not stripped:
         return True
 
-    # 1. If the JSON object is complete, parse and validate name, required args, types, and enums
-    if stripped.endswith("}") and stripped.count("{") == stripped.count("}"):
+    if _is_complete_json_object(stripped):
         try:
             payload = json.loads(stripped)
         except json.JSONDecodeError:
@@ -101,38 +151,35 @@ def _compatible_with_any_function(text: str, functions: list[FunctionDef]) -> bo
         if fn is None:
             return False
 
-        # All required keys must exist
-        if not all(req in args for req in fn.required_args):
+        required_args, arg_types, arg_enums = _extract_schema_constraints(fn)
+
+        if not all(req in args for req in required_args):
             return False
 
-        # No unknown argument keys
-        if not set(args.keys()).issubset(set(fn.arg_types.keys())):
+        if arg_types and not set(args.keys()).issubset(set(arg_types.keys())):
             return False
 
-        # Validate each argument's type and optional enum value
         for key, val in args.items():
-            expected_type = fn.arg_types.get(key)
+            expected_type = arg_types.get(key)
             if expected_type is None or not _matches_expected_type(val, expected_type):
                 return False
-            if fn.arg_enums and key in fn.arg_enums and val not in fn.arg_enums[key]:
+            if key in arg_enums and val not in arg_enums[key]:
                 return False
 
         return True
 
-    # 2. While still building the prefix, check if any defined function name is still reachable
     valid_names = [fn.name for fn in functions]
-    name_still_possible = any(
-        (name in stripped) or (name.startswith(stripped.strip('{"name": ')))
-        for name in valid_names
-    )
-    # Once `"name": "<fn_name>"` appears, require a known function name
     if '"name"' in stripped:
-        return any(f'"{fn.name}"' in stripped for fn in functions)
+        return any(
+            (f'"{name}"' in stripped)
+            or any(name.startswith(part) for part in stripped.split('"'))
+            for name in valid_names
+        )
 
-    return name_still_possible or stripped.startswith("{")
+    return stripped.startswith("{")
 
 
-def _build_token_pieces(model: Any, vocab_size: int) -> list[str]:
+def _build_token_pieces(model: Small_LLM_Model, vocab_size: int) -> list[str]:
     """Decodes each single token ID once so the inner loop avoids repeated decode calls."""
     return [str(model.decode([tok_id])) for tok_id in range(vocab_size)]
 
@@ -141,7 +188,7 @@ def get_allowed_token_ids(
     current_text: str,
     functions: list[FunctionDef],
     vocab_size: int,
-    model: Any,
+    model: Small_LLM_Model,
     generated_ids: list[int] | None = None,
     token_pieces: list[str] | None = None,
     starter_ids: list[int] | None = None,
@@ -166,7 +213,9 @@ def get_allowed_token_ids(
     if state_cache is not None and current_text in state_cache:
         return state_cache[current_text]
 
+    _ = generated_ids
     allowed_ids: list[int] = []
+
     for tok_id in range(vocab_size):
         candidate_text = current_text + pieces[tok_id]
         if _is_valid_json_prefix(candidate_text) and _compatible_with_any_function(
@@ -181,7 +230,7 @@ def get_allowed_token_ids(
 
 
 def decode_function_call(
-    model: Any,
+    model: Small_LLM_Model,
     prompt_ids: list[int],
     functions: list[FunctionDef],
     max_tokens: int = 256,
@@ -194,7 +243,8 @@ def decode_function_call(
     state_cache: dict[str, list[int]] = {}
 
     for _ in range(max_tokens):
-        logits = model.get_logits_from_input_ids(prompt_ids + generated_ids)
+        raw_logits = model.get_logits_from_input_ids(prompt_ids + generated_ids)
+        logits = torch.as_tensor(raw_logits, dtype=torch.float32)
         if vocab_size is None:
             vocab_size = int(logits.shape[-1])
             token_pieces = _build_token_pieces(model, vocab_size)
