@@ -1,4 +1,5 @@
 import json
+import time
 from typing import Any, cast
 
 import torch
@@ -42,13 +43,15 @@ def _matches_expected_type(value: Any, expected_type: str) -> bool:
     return checks.get(expected_type, False)
 
 
-def _brace_balance_outside_strings(text: str) -> tuple[int, bool]:
-    """Returns (brace_depth, is_valid_so_far) ignoring braces inside strings."""
-    in_string = False
-    escape = False
-    brace_depth = 0
-    bracket_depth = 0
-
+def _scan_json_state(
+    text: str,
+    in_string: bool = False,
+    escape: bool = False,
+    brace_depth: int = 0,
+    bracket_depth: int = 0,
+    seen_root_open: bool = False,
+) -> tuple[bool, bool, int, int, bool, bool]:
+    """Incrementally scans `text` and returns (in_string, escape, brace_depth, bracket_depth, seen_root_open, is_valid)."""
     for ch in text:
         if escape:
             escape = False
@@ -59,7 +62,22 @@ def _brace_balance_outside_strings(text: str) -> tuple[int, bool]:
         if ch == '"':
             in_string = not in_string
             continue
-        if in_string:
+        if in_string or ch.isspace():
+            continue
+
+        if not seen_root_open:
+            if ch == "{":
+                seen_root_open = True
+                brace_depth = 1
+            else:
+                return (
+                    in_string,
+                    escape,
+                    brace_depth,
+                    bracket_depth,
+                    seen_root_open,
+                    False,
+                )
             continue
 
         if ch == "{":
@@ -72,27 +90,22 @@ def _brace_balance_outside_strings(text: str) -> tuple[int, bool]:
             bracket_depth -= 1
 
         if brace_depth < 0 or bracket_depth < 0:
-            return brace_depth, False
+            return in_string, escape, brace_depth, bracket_depth, seen_root_open, False
 
-    return brace_depth, True
+        if brace_depth == 0 and bracket_depth == 0 and ch != "}":
+            return in_string, escape, brace_depth, bracket_depth, seen_root_open, False
 
-
-def _is_valid_json_prefix(text: str) -> bool:
-    stripped = text.lstrip()
-    if not stripped:
-        return True
-    if not stripped.startswith("{"):
-        return False
-    _, is_valid = _brace_balance_outside_strings(stripped)
-    return is_valid
+    return in_string, escape, brace_depth, bracket_depth, seen_root_open, True
 
 
 def _is_complete_json_object(text: str) -> bool:
     stripped = text.strip()
     if not stripped.endswith("}"):
         return False
-    brace_depth, is_valid = _brace_balance_outside_strings(stripped)
-    return is_valid and brace_depth == 0
+    _, _, brace_depth, bracket_depth, seen_root_open, is_valid = _scan_json_state(
+        stripped
+    )
+    return is_valid and seen_root_open and brace_depth == 0 and bracket_depth == 0
 
 
 def _extract_schema_constraints(
@@ -127,56 +140,41 @@ def _extract_schema_constraints(
     return required_args, arg_types, arg_enums
 
 
-def _compatible_with_any_function(text: str, functions: list[FunctionDef]) -> bool:
-    """Checks if `text` can still lead to a valid call for at least one FunctionDef."""
-    stripped = text.strip()
-    if not stripped:
-        return True
+def _is_valid_complete_call(text: str, functions: list[FunctionDef]) -> bool:
+    """Validates a complete JSON object against `functions` schemas."""
+    try:
+        payload = json.loads(text.strip())
+    except json.JSONDecodeError:
+        return False
 
-    if _is_complete_json_object(stripped):
-        try:
-            payload = json.loads(stripped)
-        except json.JSONDecodeError:
+    if not isinstance(payload, dict):
+        return False
+
+    fn_name = payload.get("name")
+    args = payload.get("arguments")
+    if not isinstance(fn_name, str) or not isinstance(args, dict):
+        return False
+
+    fn = next((f for f in functions if f.name == fn_name), None)
+    if fn is None:
+        return False
+
+    required_args, arg_types, arg_enums = _extract_schema_constraints(fn)
+
+    if not all(req in args for req in required_args):
+        return False
+
+    if arg_types and not set(args.keys()).issubset(set(arg_types.keys())):
+        return False
+
+    for key, val in args.items():
+        expected_type = arg_types.get(key)
+        if expected_type is None or not _matches_expected_type(val, expected_type):
+            return False
+        if key in arg_enums and val not in arg_enums[key]:
             return False
 
-        if not isinstance(payload, dict):
-            return False
-
-        fn_name = payload.get("name")
-        args = payload.get("arguments")
-        if not isinstance(fn_name, str) or not isinstance(args, dict):
-            return False
-
-        fn = next((f for f in functions if f.name == fn_name), None)
-        if fn is None:
-            return False
-
-        required_args, arg_types, arg_enums = _extract_schema_constraints(fn)
-
-        if not all(req in args for req in required_args):
-            return False
-
-        if arg_types and not set(args.keys()).issubset(set(arg_types.keys())):
-            return False
-
-        for key, val in args.items():
-            expected_type = arg_types.get(key)
-            if expected_type is None or not _matches_expected_type(val, expected_type):
-                return False
-            if key in arg_enums and val not in arg_enums[key]:
-                return False
-
-        return True
-
-    valid_names = [fn.name for fn in functions]
-    if '"name"' in stripped:
-        return any(
-            (f'"{name}"' in stripped)
-            or any(name.startswith(part) for part in stripped.split('"'))
-            for name in valid_names
-        )
-
-    return stripped.startswith("{")
+    return True
 
 
 def _build_token_pieces(model: Small_LLM_Model, vocab_size: int) -> list[str]:
@@ -214,14 +212,45 @@ def get_allowed_token_ids(
         return state_cache[current_text]
 
     _ = generated_ids
+    in_str, esc, brace_d, bracket_d, seen_open, is_valid = _scan_json_state(
+        current_text
+    )
+    if not is_valid:
+        fallback = list(range(vocab_size))
+        if state_cache is not None:
+            state_cache[current_text] = fallback
+        return fallback
+
+    root_closed = seen_open and not in_str and brace_d == 0 and bracket_d == 0
     allowed_ids: list[int] = []
 
     for tok_id in range(vocab_size):
-        candidate_text = current_text + pieces[tok_id]
-        if _is_valid_json_prefix(candidate_text) and _compatible_with_any_function(
-            candidate_text, functions
-        ):
-            allowed_ids.append(tok_id)
+        piece = pieces[tok_id]
+        if not piece:
+            continue
+
+        # Once the root JSON object is closed, only whitespace is allowed
+        if root_closed:
+            if piece.isspace():
+                allowed_ids.append(tok_id)
+            continue
+
+        _, _, next_brace, next_bracket, next_seen_open, piece_ok = _scan_json_state(
+            piece,
+            in_string=in_str,
+            escape=esc,
+            brace_depth=brace_d,
+            bracket_depth=bracket_d,
+            seen_root_open=seen_open,
+        )
+        if not piece_ok:
+            continue
+
+        if next_seen_open and next_brace == 0 and next_bracket == 0:
+            if not _is_valid_complete_call(current_text + piece, functions):
+                continue
+
+        allowed_ids.append(tok_id)
 
     result = allowed_ids if allowed_ids else list(range(vocab_size))
     if state_cache is not None:
@@ -234,20 +263,27 @@ def decode_function_call(
     prompt_ids: list[int],
     functions: list[FunctionDef],
     max_tokens: int = 256,
+    token_pieces: list[str] | None = None,
+    starter_ids: list[int] | None = None,
 ) -> str:
     generated_ids: list[int] = []
     current_text: str = ""
-    vocab_size: int | None = None
-    token_pieces: list[str] | None = None
-    starter_ids: list[int] | None = None
+    vocab_size: int | None = len(token_pieces) if token_pieces is not None else None
     state_cache: dict[str, list[int]] = {}
+    start_time = time.perf_counter()
 
-    for _ in range(max_tokens):
+    for step in range(max_tokens):
+        if step > 0 and step % 20 == 0:
+            elapsed = time.perf_counter() - start_time
+            print(f"    ...step {step}/{max_tokens} ({elapsed:.1f}s)", flush=True)
+
         raw_logits = model.get_logits_from_input_ids(prompt_ids + generated_ids)
         logits = torch.as_tensor(raw_logits, dtype=torch.float32)
         if vocab_size is None:
             vocab_size = int(logits.shape[-1])
+        if token_pieces is None:
             token_pieces = _build_token_pieces(model, vocab_size)
+        if starter_ids is None:
             starter_ids = [
                 tok_id
                 for tok_id in range(vocab_size)
